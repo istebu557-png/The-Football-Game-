@@ -44,26 +44,40 @@ export class InputManager {
         if (!this.isSwiping) return;
         event.preventDefault(); // Prevent scrolling
         this.points.push(this.getPoint(event));
+
+        if (this.onMove) this.onMove(this.points);
     }
 
     endSwipe(event) {
         if (!this.isSwiping) return;
         this.isSwiping = false;
 
+        if (this.onEnd) this.onEnd();
+
         // Analyze swipe
-        if (this.points.length < 5) return; // Too short
+        if (this.points.length < 3) return; // Too short, allow faster inputs
 
         const start = this.points[0];
         const end = this.points[this.points.length - 1];
 
         const dx = end.x - start.x;
-        const dy = end.y - start.y; // Screen coords: y increases downwards
+        const dy = end.y - start.y;
+
+        const distance = Math.sqrt(dx*dx + dy*dy);
+
+        // Minimum distance to count as a shot (avoid taps)
+        if (distance < 50) return;
+
+        // Note: 'start' and 'end' were already defined above.
+        // Removing redeclaration to fix "Identifier 'start' has already been declared" error.
+
+        // dy is already calculated above.
 
         // We expect an upward swipe for shooting (dy should be negative)
         if (dy > 0) return;
 
         const dt = end.time - start.time;
-        const distance = Math.sqrt(dx*dx + dy*dy);
+        // distance already calculated
         const speed = distance / dt; // Pixels per ms
 
         // Calculate vector direction (normalized)

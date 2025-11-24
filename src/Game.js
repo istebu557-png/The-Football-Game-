@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { InputManager } from './InputManager.js';
+import { createSoccerBallTexture, createFieldTexture } from './TextureGenerator.js';
 
 export class Game {
     constructor() {
@@ -10,6 +11,9 @@ export class Game {
         this.addLights();
 
         this.inputManager = new InputManager(document.getElementById('game-container'), this.shootBall.bind(this));
+
+        // Visual Feedback for Swipe
+        this.setupSwipeVisuals();
 
         this.animate();
 
@@ -58,10 +62,14 @@ export class Game {
     createObjects() {
         // --- Ground ---
         const groundGeo = new THREE.PlaneGeometry(100, 100);
-        const groundMat = new THREE.MeshStandardMaterial({ color: 0x2E8B57 }); // SeaGreen
+        // Use procedural texture
+        const groundTex = createFieldTexture();
+        const groundMat = new THREE.MeshStandardMaterial({ map: groundTex });
+
         this.groundMesh = new THREE.Mesh(groundGeo, groundMat);
         this.groundMesh.rotation.x = -Math.PI / 2;
         this.groundMesh.receiveShadow = true;
+        // Adjust texture alignment if needed, for now just place it
         this.scene.add(this.groundMesh);
 
         const groundShape = new CANNON.Plane();
@@ -98,6 +106,38 @@ export class Game {
         this.createCylinder(postRadius, goalWidth, 0, goalHeight, goalZ, postMat, this.postMaterial, true);
     }
 
+    setupSwipeVisuals() {
+        this.swipeLine = document.createElement('div');
+        this.swipeLine.style.position = 'absolute';
+        this.swipeLine.style.top = '0';
+        this.swipeLine.style.left = '0';
+        this.swipeLine.style.width = '100%';
+        this.swipeLine.style.height = '100%';
+        this.swipeLine.style.pointerEvents = 'none';
+        this.swipeLine.innerHTML = `<svg id="swipe-svg" width="100%" height="100%" style="position:absolute; top:0; left:0;"></svg>`;
+        document.body.appendChild(this.swipeLine);
+        this.svgPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        this.svgPath.setAttribute("stroke", "yellow");
+        this.svgPath.setAttribute("stroke-width", "5");
+        this.svgPath.setAttribute("fill", "none");
+        this.swipeLine.querySelector('#swipe-svg').appendChild(this.svgPath);
+
+        // Listen to InputManager updates
+        this.inputManager.onMove = (points) => this.drawSwipePath(points);
+        this.inputManager.onEnd = () => {
+            this.svgPath.setAttribute("d", ""); // Clear
+        };
+    }
+
+    drawSwipePath(points) {
+        if (!points || points.length < 2) return;
+        let d = `M ${points[0].x} ${points[0].y}`;
+        for (let i = 1; i < points.length; i++) {
+            d += ` L ${points[i].x} ${points[i].y}`;
+        }
+        this.svgPath.setAttribute("d", d);
+    }
+
     createCylinder(radius, length, x, y, z, threeMat, cannonMat, horizontal = false) {
         // Three.js
         const geo = new THREE.CylinderGeometry(radius, radius, length, 16);
@@ -128,7 +168,8 @@ export class Game {
 
         // Visual
         const geo = new THREE.SphereGeometry(radius, 32, 32);
-        const mat = new THREE.MeshStandardMaterial({ color: 0xFFFFFF }); // White for now
+        const ballTex = createSoccerBallTexture();
+        const mat = new THREE.MeshStandardMaterial({ map: ballTex });
         this.ballMesh = new THREE.Mesh(geo, mat);
         this.ballMesh.castShadow = true;
         this.scene.add(this.ballMesh);
@@ -166,74 +207,112 @@ export class Game {
         this.keeperState.isReacting = false;
         this.keeperState.reactionTimer = 0;
 
-        // Calculate Impulse Vector
-        // data.x is L/R direction (-0.5 to 0.5 approx)
-        // data.y is Power/Height (0 to 1 approx)
-        // data.speed is px/ms (e.g. 1 to 5)
+        // --- Tuned Physics ---
 
-        const powerScale = 15;
-        const forwardForce = data.speed * powerScale;
+        // Speed is typically 0.5 to 3.0 px/ms.
+        // Let's ensure a minimum power.
+        const speed = Math.max(data.speed, 0.5);
+
+        const powerScale = 18; // Increased from 15
+        const forwardForce = speed * powerScale;
 
         // X: Left/Right based on swipe direction
-        // Y: Up based on swipe verticality + slight arc
-        // Z: Forward (Negative Z)
+        // Y: Up.
+        // If swipe is short/slow, data.y might be small.
+        // We want a minimum lift to reach the goal.
 
-        const forceX = data.x * forwardForce * 0.8;
-        const forceY = data.y * forwardForce * 0.5 + 2; // Ensure some lift
+        const forceX = data.x * forwardForce * 1.0; // More sensitive to horizontal swipe
+
+        // Calculate lift based on speed and swipe "upness"
+        // Base lift + multiplier
+        const forceY = (data.y * forwardForce * 0.6) + 3;
+
         const forceZ = -forwardForce;
 
         const impulse = new CANNON.Vec3(forceX, forceY, forceZ);
         this.ballBody.applyImpulse(impulse, this.ballBody.position);
 
-        // Apply Spin (Angular Velocity)
-        // data.curve is roughly -20 to 20? Need to tune.
-        // Spin around Y axis affects curve? No, Magnus effect works via cross product.
-        // Top spin (X-axis) -> dips down
-        // Side spin (Y-axis) -> curves L/R
+        // --- Spin / Curve ---
+        // data.curve is roughly -100 to 100 range from InputManager?
+        // Let's clamp it.
 
-        // If curve > 0 (Right curve), we need counter-clockwise spin around Y?
-        // Actually, Magnus force F = S x V.
-        // If V is Forward (-Z), and we want F to Right (+X).
-        // V = (0, 0, -1). F = (1, 0, 0).
-        // S x (0,0,-1) = (1,0,0) -> S needs component in +Y ?
-        // (0, 1, 0) x (0, 0, -1) = (-1, 0, 0) -> Left force.
-        // So for Right Curve (+X force), we need -Y spin (Clockwise).
+        let curve = data.curve;
+        // Dampen extreme curves
+        if (curve > 50) curve = 50;
+        if (curve < -50) curve = -50;
 
-        const spinY = -data.curve * 10; // Tuning factor
-
-        // Add some top spin for dip (optional)
-        const spinX = 5;
+        const spinY = -curve * 20; // Increased spin effect
+        const spinX = 5 + (speed * 2); // Top spin increases with speed for "dip"
 
         this.ballBody.angularVelocity.set(spinX, spinY, 0);
     }
 
     createGoalkeeper() {
-        // Placeholder: A red capsule/box
-        const width = 1;
-        const height = 1.8;
-        const depth = 0.5;
-
-        // Visual
-        const geo = new THREE.BoxGeometry(width, height, depth);
-        const mat = new THREE.MeshStandardMaterial({ color: 0xFF0000 });
-        this.keeperMesh = new THREE.Mesh(geo, mat);
-        this.keeperMesh.castShadow = true;
-        this.keeperMesh.position.set(0, height/2, -14.5); // Slightly in front of goal line (-15)
+        // Improved Model: Humanoid Group
+        this.keeperMesh = new THREE.Group();
+        // Ensure the group is added to the scene
         this.scene.add(this.keeperMesh);
 
-        // Physics (Kinematic because we control its position directly)
-        const shape = new CANNON.Box(new CANNON.Vec3(width/2, height/2, depth/2));
+        const matRed = new THREE.MeshStandardMaterial({ color: 0xD0312D }); // Jersey Red
+        const matSkin = new THREE.MeshStandardMaterial({ color: 0xFFCCAA }); // Skin
+        const matBlack = new THREE.MeshStandardMaterial({ color: 0x111111 }); // Shorts/Shoes
+
+        // Torso
+        const torsoGeo = new THREE.BoxGeometry(0.5, 0.7, 0.3);
+        const torso = new THREE.Mesh(torsoGeo, matRed);
+        torso.position.y = 1.1;
+        torso.castShadow = true;
+        this.keeperMesh.add(torso);
+
+        // Head
+        const headGeo = new THREE.BoxGeometry(0.25, 0.3, 0.25);
+        const head = new THREE.Mesh(headGeo, matSkin);
+        head.position.y = 1.6;
+        head.castShadow = true;
+        this.keeperMesh.add(head);
+
+        // Legs
+        const legGeo = new THREE.BoxGeometry(0.18, 0.8, 0.2);
+        const leftLeg = new THREE.Mesh(legGeo, matBlack);
+        leftLeg.position.set(-0.15, 0.4, 0);
+        leftLeg.castShadow = true;
+        this.keeperMesh.add(leftLeg);
+
+        const rightLeg = new THREE.Mesh(legGeo, matBlack);
+        rightLeg.position.set(0.15, 0.4, 0);
+        rightLeg.castShadow = true;
+        this.keeperMesh.add(rightLeg);
+
+        // Arms
+        const armGeo = new THREE.BoxGeometry(0.15, 0.6, 0.15);
+        const leftArm = new THREE.Mesh(armGeo, matRed);
+        leftArm.position.set(-0.35, 1.1, 0);
+        leftArm.castShadow = true;
+        this.keeperMesh.add(leftArm);
+
+        const rightArm = new THREE.Mesh(armGeo, matRed);
+        rightArm.position.set(0.35, 1.1, 0);
+        rightArm.castShadow = true;
+        this.keeperMesh.add(rightArm);
+
+        this.keeperMesh.position.set(0, 0, -14.5);
+        // this.scene.add(this.keeperMesh); // Already added at start of function
+
+        // Physics (Simple bounding box for collision)
+        // Size of the group approx: Width 1, Height 1.8, Depth 0.3
+        const shape = new CANNON.Box(new CANNON.Vec3(0.5, 0.9, 0.25));
         this.keeperBody = new CANNON.Body({
-            mass: 0, // Static/Kinematic
+            mass: 0,
             type: CANNON.Body.KINEMATIC,
-            position: new CANNON.Vec3(0, height/2, -14.5)
+            position: new CANNON.Vec3(0, 0.9, -14.5)
         });
         this.keeperBody.addShape(shape);
         this.world.addBody(this.keeperBody);
 
         // AI State
+        const keeperHeight = 1.8; // Approximate height of group
         this.keeperState = {
-            startPos: new CANNON.Vec3(0, height/2, -14.5),
+            startPos: new CANNON.Vec3(0, keeperHeight/2, -14.5),
             targetX: 0,
             reactionTime: 0.3, // seconds
             reactionTimer: 0,
